@@ -1,0 +1,183 @@
+import re
+import inspect
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from anthropic import Anthropic
+from langsmith import traceable
+
+MAX_ITERATIONS = 10
+MAX_TOKENS = 16000
+MODEL = "claude-sonnet-5-6"
+
+SYSTEM_PROMPT = (
+    "You are a helpful shopping assistant for an e-commerce business. "
+    "You have access to a product catalog tool and a discount tool."
+)
+
+# reads ANTHROPIC_API_KEY from the environment
+client = Anthropic()
+
+# Tools - plain python functions, no @tool decorator
+
+@traceable(run_type="tool")
+def get_product_price(product: str) -> float:
+    """Look up the price of a product in the catalog"""
+    print(f"   >> Executing get_product_price for {product}")
+
+    prices = {
+        "laptop": 123.00,
+        "mouse": 14.56,
+        "keyboard": 24.50
+    }
+
+    return prices.get(product, 0)
+
+@traceable(run_type="tool")
+def apply_discount(price: float, tier: str) -> float:
+    """Apply a discount tier to a price and return the final price.
+        Available tiers: bronze, silver, gold"""
+    print(f"   >> Executing apply_discount, price={price} and tier={tier}")
+
+    discount_percentages = {
+        "gold": 20,
+        "silver": 10,
+        "bronze": 5
+    }
+
+    discount_percentage = int(discount_percentages.get(tier, 0))
+
+    price_num = float(price)
+
+    discounted_price = price_num - (price_num*(discount_percentage/100))
+
+    return round(discounted_price, 2)
+
+# Tool schemas - langchain's @tool generated these from the signature and docstring,
+# here we write them by hand. This is all the LLM ever sees of our tools.
+
+# Maps the tool name returned by the LLM to the function we run
+
+TOOLS_DICT = {
+    "get_product_price": get_product_price,
+    "apply_discount": apply_discount
+}
+
+# delete the TOOLS json schema..tools now live inside the prompt as simple text
+# we derive descriptions from the functions themselves using 'inspect'!!!!!
+
+def get_tool_desc(tools):
+    desctiptions = []
+    for tool_name, tool_function in tools.items():
+        original_function = getattr(tool_function, "__wrapped__", tool_function)
+        signature = inspect.signature(original_function)
+        docstring = inspect.getdoc(original_function) or ""
+        desctiptions.append(f"{tool_name}{signature} - {docstring}")
+
+    return "\n".join(desctiptions)
+
+tool_descriptions = get_tool_desc(TOOLS_DICT)
+tool_names = ", ".join(TOOLS_DICT.keys())
+
+react_prompt = f"""
+Answer the following questions as best you can. You have access to the following tools:
+
+{tool_descriptions}
+
+Use the following format:
+
+Question: the input question you must answer
+Thought: you should always think about what to do
+Action: the action to take, should be one of [{tool_names}]
+Action Input: the input to the action
+Observation: the result of the action
+... (this Thought/Action/Action Input/Observation can repeat N times)
+Thought: I now know the final answer
+Final Answer: the final answer to the original input question
+
+Begin!
+
+Question: {{question}}
+Thought:"""
+
+@traceable(name="anthropic chat", run_type="llm")
+def call_llm(messages: list):
+    return client.messages.create(
+        model=MODEL,
+        max_tokens=MAX_TOKENS,
+        stop_sequences=["\nObservation"],
+        messages=messages
+    )
+
+# Agent loop = ReAct loop
+
+@traceable(name="raw react prompt")
+def run_agent(query: str):
+    print(f"Query  ------->>>>>>>  {query}")
+
+    prompt = react_prompt.format(question=query)
+    scratchpad=""
+
+    for iteration in range(1, MAX_ITERATIONS+1):
+        print(f"\nIteration ------> {iteration}")
+
+        full_prompt = prompt + scratchpad
+
+        messages = [{
+            "role": "user",
+            "content": full_prompt
+        }]
+
+        response = call_llm(messages)
+
+        model_output = response.content[-1].text
+
+        print(f"Model output ----->>>> {model_output}")
+
+        final_answer_match = re.search(r"Final Answer:\s*(.+)", model_output)
+
+        if final_answer_match:
+            final_answer = final_answer_match.group(1).strip()
+            print("\n" + "*"*60)
+            print(f"Final answer: :{final_answer}")
+            return final_answer
+
+        # response.content is a list of blocks: text, tool_use, thinking...
+
+        action_match = re.search(r"Action:\s*(.+)", model_output)
+        action_input_match = re.search(r"Action Input:\s*(.+)", model_output)
+
+        if not action_match or not action_input_match:
+            print("ERROR !")
+            break
+
+        tool_name = action_match.group(1).strip()
+        tool_input_raw = action_input_match.group(1).strip()
+
+        print(f"\nTool selected ---->> {tool_name} with args {tool_input_raw}")
+
+        # Split comma-separated args; strip key= prefix if LLM outputs key=value format
+        raw_args = [x.strip() for x in tool_input_raw.split(",")]
+        args = [x.split("=", 1)[-1].strip().strip("'\"") for x in raw_args]
+
+       
+        print(f"\nTool executing ---->>> {tool_name} with args {args}")
+
+        if tool_name not in TOOLS_DICT:
+            observation = f"Error: Tool {tool_name} not found"
+        else:
+            observation = str(TOOLS_DICT[tool_name](*args))
+
+        print(f"\nTool result ---->>> {observation}")
+
+        scratchpad += f"{model_output}\nObservation: {observation}\nThought:"
+
+    print("ERROR: Max Iterations reached without an answer")
+    return None
+
+
+if __name__ == "__main__":
+    print("Hello Anthropic SDK agent (raw tool calling)")
+    print()
+    result = run_agent("what is price of a laptop after applying gold discount?")
