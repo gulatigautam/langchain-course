@@ -34,6 +34,7 @@ prompt_template = ChatPromptTemplate.from_template(
     {context}
     
     Question: {question}
+    
 
     Provide a detailed answer:"""
 )
